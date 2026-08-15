@@ -139,6 +139,10 @@ GR00T_N1_7_DEFAULTS: dict[str, Any] = {
     "tune_projector": True,
     "tune_diffusion_model": True,
     "tune_vlln": True,
+    "use_joint_variable_tokens": False,
+    "joint_variable_num_variables": 0,
+    "joint_variable_types": [],
+    "joint_variable_state_indices": [],
     "state_dropout_prob": 0.2,
     "exclude_state": False,
     "use_mean_std": False,
@@ -242,6 +246,185 @@ class MultiEmbodimentActionEncoder(nn.Module):
         time_emb = self.pos_encoding(timesteps).to(dtype=action_emb.dtype)
         x = swish(self.W2(torch.cat([action_emb, time_emb], dim=-1), cat_ids))
         return self.W3(x, cat_ids)
+
+
+class JointVariableTokenEncoder(nn.Module):
+    """Encode complete per-joint trajectories as iTransformer-style variable tokens."""
+
+    TYPE_NAMES = ("arm", "gripper")
+
+    def __init__(
+        self,
+        *,
+        action_horizon: int,
+        state_history_length: int,
+        model_dim: int,
+        num_variables: int,
+        variable_types: list[str],
+        state_indices: list[int],
+        max_num_embodiments: int,
+    ) -> None:
+        super().__init__()
+        if num_variables <= 0:
+            raise ValueError(
+                "joint_variable_num_variables must be positive when joint-variable tokens are enabled."
+            )
+        if len(variable_types) != num_variables:
+            raise ValueError(f"Expected {num_variables} joint variable types, got {len(variable_types)}.")
+        if len(state_indices) != num_variables:
+            raise ValueError(
+                f"Expected {num_variables} joint variable state indices, got {len(state_indices)}."
+            )
+        unsupported_types = set(variable_types) - set(self.TYPE_NAMES)
+        if unsupported_types:
+            raise ValueError(f"Unsupported joint variable types: {sorted(unsupported_types)}")
+
+        self.num_variables = num_variables
+        self._variable_types = tuple(variable_types)
+        self._state_index_values = tuple(state_indices)
+        type_to_id = {name: index for index, name in enumerate(self.TYPE_NAMES)}
+        self.register_buffer(
+            "variable_type_ids",
+            torch.tensor([type_to_id[name] for name in variable_types], dtype=torch.long),
+            persistent=False,
+        )
+        self.register_buffer(
+            "state_indices",
+            torch.tensor(state_indices, dtype=torch.long),
+            persistent=False,
+        )
+
+        def make_encoder(input_dim: int) -> nn.Sequential:
+            return nn.Sequential(
+                nn.Linear(input_dim, model_dim),
+                nn.GELU(),
+                nn.Linear(model_dim, model_dim),
+            )
+
+        # The two actuator families deliberately do not share projection weights.
+        self.action_encoders = nn.ModuleDict({name: make_encoder(action_horizon) for name in self.TYPE_NAMES})
+        self.state_encoders = nn.ModuleDict(
+            {name: make_encoder(state_history_length) for name in self.TYPE_NAMES}
+        )
+        self.joint_identity_embedding = nn.Embedding(num_variables, model_dim)
+        self.joint_type_embedding = nn.Embedding(len(self.TYPE_NAMES), model_dim)
+        self.embodiment_embedding = nn.Embedding(max_num_embodiments, model_dim)
+        self.diffusion_timestep_embedding = SinusoidalPositionalEncoding(model_dim)
+        self.output_norm = nn.LayerNorm(model_dim)
+
+    def reset_metadata_buffers(self) -> None:
+        """Materialize config-derived index buffers after HF's meta-device loading."""
+
+        device = self.output_norm.weight.device
+        type_to_id = {name: index for index, name in enumerate(self.TYPE_NAMES)}
+        self.variable_type_ids = torch.tensor(
+            [type_to_id[name] for name in self._variable_types],
+            dtype=torch.long,
+            device=device,
+        )
+        self.state_indices = torch.tensor(self._state_index_values, dtype=torch.long, device=device)
+
+    def _select_type_projection(self, values: torch.Tensor, projections: nn.ModuleDict) -> torch.Tensor:
+        all_type_outputs = torch.stack(
+            [projections[name](values) for name in self.TYPE_NAMES],
+            dim=2,
+        )
+        selector = F.one_hot(
+            self.variable_type_ids,
+            num_classes=len(self.TYPE_NAMES),
+        ).to(device=values.device, dtype=values.dtype)
+        return (all_type_outputs * selector[None, :, :, None]).sum(dim=2)
+
+    def encode_state(self, state: torch.Tensor) -> torch.Tensor:
+        """Return typed state features with shape ``(B, J, D)``."""
+
+        selected_state = state.index_select(-1, self.state_indices).transpose(1, 2)
+        return self._select_type_projection(selected_state, self.state_encoders)
+
+    def forward(
+        self,
+        actions: torch.Tensor,
+        timesteps: torch.Tensor,
+        embodiment_ids: torch.Tensor,
+        state_features: torch.Tensor,
+    ) -> torch.Tensor:
+        """Embed ``(B, H, J)`` trajectories into ``(B, J, D)`` tokens."""
+
+        if actions.shape[-1] != self.num_variables:
+            raise ValueError(
+                f"Expected {self.num_variables} joint action variables, got {actions.shape[-1]}."
+            )
+        trajectories = actions.transpose(1, 2)
+        action_features = self._select_type_projection(trajectories, self.action_encoders)
+
+        batch_size = actions.shape[0]
+        joint_ids = torch.arange(self.num_variables, device=actions.device)
+        token_features = action_features + state_features
+        token_features = token_features + self.joint_identity_embedding(joint_ids)[None]
+        token_features = token_features + self.joint_type_embedding(self.variable_type_ids)[None]
+        token_features = token_features + self.embodiment_embedding(embodiment_ids.long())[:, None]
+        expanded_timesteps = timesteps[:, None].expand(batch_size, self.num_variables)
+        token_features = token_features + self.diffusion_timestep_embedding(expanded_timesteps).to(
+            dtype=token_features.dtype
+        )
+        return self.output_norm(token_features)
+
+
+class JointVariableTokenDecoder(nn.Module):
+    """Decode joint tokens with independent arm and gripper parameter sets."""
+
+    TYPE_NAMES = JointVariableTokenEncoder.TYPE_NAMES
+
+    def __init__(
+        self,
+        *,
+        input_dim: int,
+        action_horizon: int,
+        variable_types: list[str],
+    ) -> None:
+        super().__init__()
+        type_to_id = {name: index for index, name in enumerate(self.TYPE_NAMES)}
+        self._variable_types = tuple(variable_types)
+        self.register_buffer(
+            "variable_type_ids",
+            torch.tensor([type_to_id[name] for name in variable_types], dtype=torch.long),
+            persistent=False,
+        )
+        self.decoders = nn.ModuleDict(
+            {
+                name: nn.Sequential(
+                    nn.Linear(input_dim, input_dim),
+                    nn.GELU(),
+                    nn.Linear(input_dim, action_horizon),
+                )
+                for name in self.TYPE_NAMES
+            }
+        )
+
+    def reset_metadata_buffers(self) -> None:
+        """Materialize config-derived type indices after HF's meta-device loading."""
+
+        device = next(self.decoders.parameters()).device
+        type_to_id = {name: index for index, name in enumerate(self.TYPE_NAMES)}
+        self.variable_type_ids = torch.tensor(
+            [type_to_id[name] for name in self._variable_types],
+            dtype=torch.long,
+            device=device,
+        )
+
+    def forward(self, token_features: torch.Tensor) -> torch.Tensor:
+        """Return flow velocities with shape ``(B, H, J)``."""
+
+        all_type_outputs = torch.stack(
+            [self.decoders[name](token_features) for name in self.TYPE_NAMES],
+            dim=2,
+        )
+        selector = F.one_hot(
+            self.variable_type_ids,
+            num_classes=len(self.TYPE_NAMES),
+        ).to(device=token_features.device, dtype=token_features.dtype)
+        per_variable_trajectories = (all_type_outputs * selector[None, :, :, None]).sum(dim=2)
+        return per_variable_trajectories.transpose(1, 2)
 
 
 class Qwen3Backbone(nn.Module):
@@ -484,30 +667,48 @@ class GR00TN17ActionHead(nn.Module):
         self.action_dim = config.max_action_dim
         self.action_horizon = config.action_horizon
         self.num_inference_timesteps = config.num_inference_timesteps
-        self.state_encoder = CategorySpecificMLP(
-            num_categories=config.max_num_embodiments,
-            input_dim=config.max_state_dim * config.state_history_length,
-            hidden_dim=self.hidden_size,
-            output_dim=self.input_embedding_dim,
-        )
-        self.action_encoder = MultiEmbodimentActionEncoder(
-            action_dim=self.action_dim,
-            hidden_size=self.input_embedding_dim,
-            num_embodiments=config.max_num_embodiments,
-        )
-        self.action_decoder = CategorySpecificMLP(
-            num_categories=config.max_num_embodiments,
-            input_dim=self.hidden_size,
-            hidden_dim=self.hidden_size,
-            output_dim=self.action_dim,
-        )
+        self.use_joint_variable_tokens = config.use_joint_variable_tokens
+        if self.use_joint_variable_tokens:
+            self.joint_variable_num_variables = config.joint_variable_num_variables
+            self.joint_variable_encoder = JointVariableTokenEncoder(
+                action_horizon=self.action_horizon,
+                state_history_length=config.state_history_length,
+                model_dim=self.input_embedding_dim,
+                num_variables=self.joint_variable_num_variables,
+                variable_types=config.joint_variable_types,
+                state_indices=config.joint_variable_state_indices,
+                max_num_embodiments=config.max_num_embodiments,
+            )
+            self.joint_variable_decoder = JointVariableTokenDecoder(
+                input_dim=self.hidden_size,
+                action_horizon=self.action_horizon,
+                variable_types=config.joint_variable_types,
+            )
+        else:
+            self.state_encoder = CategorySpecificMLP(
+                num_categories=config.max_num_embodiments,
+                input_dim=config.max_state_dim * config.state_history_length,
+                hidden_dim=self.hidden_size,
+                output_dim=self.input_embedding_dim,
+            )
+            self.action_encoder = MultiEmbodimentActionEncoder(
+                action_dim=self.action_dim,
+                hidden_size=self.input_embedding_dim,
+                num_embodiments=config.max_num_embodiments,
+            )
+            self.action_decoder = CategorySpecificMLP(
+                num_categories=config.max_num_embodiments,
+                input_dim=self.hidden_size,
+                hidden_dim=self.hidden_size,
+                output_dim=self.action_dim,
+            )
         self.vlln = nn.LayerNorm(config.backbone_embedding_dim) if config.use_vlln else nn.Identity()
         vl_self_attention_cfg = getattr(config, "vl_self_attention_cfg", None)
         if vl_self_attention_cfg and vl_self_attention_cfg.get("num_layers", 0) > 0:
             self.vl_self_attention = SelfAttentionTransformer(**vl_self_attention_cfg)
         else:
             self.vl_self_attention = nn.Identity()
-        if config.add_pos_embed:
+        if config.add_pos_embed and not self.use_joint_variable_tokens:
             self.position_embedding = nn.Embedding(config.max_seq_len, self.input_embedding_dim)
             nn.init.normal_(self.position_embedding.weight, mean=0.0, std=0.02)
         self.state_dropout_prob = config.state_dropout_prob
@@ -516,6 +717,12 @@ class GR00TN17ActionHead(nn.Module):
         self._beta_dist = None
         self.num_timestep_buckets = config.num_timestep_buckets
         self.set_trainable_parameters(config.tune_projector, config.tune_diffusion_model, config.tune_vlln)
+
+    def reset_joint_variable_metadata_buffers(self) -> None:
+        if not self.use_joint_variable_tokens:
+            return
+        self.joint_variable_encoder.reset_metadata_buffers()
+        self.joint_variable_decoder.reset_metadata_buffers()
 
     def set_trainable_parameters(
         self, tune_projector: bool, tune_diffusion_model: bool, tune_vlln: bool
@@ -526,11 +733,15 @@ class GR00TN17ActionHead(nn.Module):
         for parameter in self.parameters():
             parameter.requires_grad = True
         if not tune_projector:
-            self.state_encoder.requires_grad_(False)
-            self.action_encoder.requires_grad_(False)
-            self.action_decoder.requires_grad_(False)
-            if self.config.add_pos_embed:
-                self.position_embedding.requires_grad_(False)
+            if self.use_joint_variable_tokens:
+                self.joint_variable_encoder.requires_grad_(False)
+                self.joint_variable_decoder.requires_grad_(False)
+            else:
+                self.state_encoder.requires_grad_(False)
+                self.action_encoder.requires_grad_(False)
+                self.action_decoder.requires_grad_(False)
+                if self.config.add_pos_embed:
+                    self.position_embedding.requires_grad_(False)
         if not tune_diffusion_model:
             self.model.requires_grad_(False)
         if not tune_vlln:
@@ -540,11 +751,15 @@ class GR00TN17ActionHead(nn.Module):
     def set_frozen_modules_to_eval_mode(self) -> None:
         if self.training:
             if not self.tune_projector:
-                self.state_encoder.eval()
-                self.action_encoder.eval()
-                self.action_decoder.eval()
-                if self.config.add_pos_embed:
-                    self.position_embedding.eval()
+                if self.use_joint_variable_tokens:
+                    self.joint_variable_encoder.eval()
+                    self.joint_variable_decoder.eval()
+                else:
+                    self.state_encoder.eval()
+                    self.action_encoder.eval()
+                    self.action_decoder.eval()
+                    if self.config.add_pos_embed:
+                        self.position_embedding.eval()
             if not self.tune_diffusion_model:
                 self.model.eval()
             if not self.tune_vlln:
@@ -567,6 +782,9 @@ class GR00TN17ActionHead(nn.Module):
     def forward(self, backbone_output: BatchFeature, action_input: BatchFeature) -> BatchFeature:
         self.set_frozen_modules_to_eval_mode()
         backbone_output = self.process_backbone_output(backbone_output)
+        if self.use_joint_variable_tokens:
+            return self._forward_joint_variable(backbone_output, action_input)
+
         vl_embeds = backbone_output.backbone_features
         device = vl_embeds.device
         embodiment_id = action_input.embodiment_id
@@ -630,11 +848,88 @@ class GR00TN17ActionHead(nn.Module):
             }
         )
 
+    def _forward_joint_variable(
+        self, backbone_output: BatchFeature, action_input: BatchFeature
+    ) -> BatchFeature:
+        """Flow-matching training with joints, rather than timesteps, as DiT tokens."""
+
+        vl_embeds = backbone_output.backbone_features
+        embodiment_id = action_input.embodiment_id
+        state = action_input.state
+        if state.shape[1] != self.config.state_history_length:
+            raise ValueError("state history length does not match GR00T N1.7 config.")
+        state_features = self.joint_variable_encoder.encode_state(state)
+
+        if self.training and self.state_dropout_prob > 0:
+            do_dropout = (
+                torch.rand(state_features.shape[0], device=state_features.device) < self.state_dropout_prob
+            )
+            state_features = state_features * (1 - do_dropout[:, None, None].to(dtype=state_features.dtype))
+
+        actions = action_input.action[:, :, : self.joint_variable_num_variables]
+        noise = torch.randn(actions.shape, device=actions.device, dtype=actions.dtype)
+        t = self.sample_time(actions.shape[0], device=actions.device, dtype=actions.dtype)
+        noisy_trajectory = (1 - t[:, None, None]) * noise + t[:, None, None] * actions
+        velocity = actions - noise
+        t_discretized = (t * self.num_timestep_buckets).long()
+        joint_tokens = self.joint_variable_encoder(
+            noisy_trajectory,
+            t_discretized,
+            embodiment_id,
+            state_features,
+        )
+
+        if self.config.use_alternate_vl_dit:
+            model_output, _ = self.model(
+                hidden_states=joint_tokens,
+                encoder_hidden_states=vl_embeds,
+                encoder_attention_mask=backbone_output.backbone_attention_mask,
+                timestep=t_discretized,
+                return_all_hidden_states=True,
+                image_mask=backbone_output.image_mask,
+                backbone_attention_mask=backbone_output.backbone_attention_mask,
+            )
+        else:
+            model_output, _ = self.model(
+                hidden_states=joint_tokens,
+                encoder_hidden_states=vl_embeds,
+                encoder_attention_mask=backbone_output.backbone_attention_mask,
+                timestep=t_discretized,
+                return_all_hidden_states=True,
+            )
+
+        pred_velocity = self.joint_variable_decoder(model_output)
+        action_mask = action_input.action_mask
+        if action_mask.ndim == 2:
+            action_mask = action_mask[:, :, None].expand_as(pred_velocity)
+        else:
+            action_mask = action_mask[:, :, : self.joint_variable_num_variables]
+        action_loss = F.mse_loss(pred_velocity, velocity, reduction="none") * action_mask
+        loss = action_loss.sum() / (action_mask.sum() + 1e-6)
+        return BatchFeature(
+            data={
+                "loss": loss,
+                "action_loss": action_loss,
+                "action_mask": action_mask,
+                "backbone_features": vl_embeds,
+                "state_features": state_features,
+                "joint_tokens": joint_tokens,
+            }
+        )
+
     def _encode_features(self, backbone_output: BatchFeature, action_input: BatchFeature) -> BatchFeature:
         backbone_output = self.process_backbone_output(backbone_output)
         state = action_input.state
         if state.shape[1] != self.config.state_history_length:
             raise ValueError("state history length does not match GR00T N1.7 config.")
+        if self.use_joint_variable_tokens:
+            state_features = self.joint_variable_encoder.encode_state(state)
+            return BatchFeature(
+                data={
+                    "backbone_features": backbone_output.backbone_features,
+                    "state_features": state_features,
+                }
+            )
         state = state.view(state.shape[0], 1, -1)
         state_features = self.state_encoder(state, action_input.embodiment_id)
         return BatchFeature(
@@ -651,6 +946,16 @@ class GR00TN17ActionHead(nn.Module):
         action_input: BatchFeature,
         options: dict[str, Any] | None = None,
     ) -> BatchFeature:
+        if self.use_joint_variable_tokens:
+            return self._get_joint_variable_action_with_features(
+                backbone_features=backbone_features,
+                state_features=state_features,
+                embodiment_id=embodiment_id,
+                backbone_output=backbone_output,
+                action_input=action_input,
+                options=options,
+            )
+
         vl_embeds = backbone_features
         batch_size = vl_embeds.shape[0]
         device = vl_embeds.device
@@ -711,6 +1016,87 @@ class GR00TN17ActionHead(nn.Module):
             data={
                 "action_pred": actions,
                 "backbone_features": vl_embeds,
+                "state_features": state_features,
+            }
+        )
+
+    def _get_joint_variable_action_with_features(
+        self,
+        *,
+        backbone_features: torch.Tensor,
+        state_features: torch.Tensor,
+        embodiment_id: torch.Tensor,
+        backbone_output: BatchFeature,
+        action_input: BatchFeature,
+        options: dict[str, Any] | None,
+    ) -> BatchFeature:
+        """Denoise per-joint trajectory tokens and pad back to the native action width."""
+
+        batch_size = backbone_features.shape[0]
+        device = backbone_features.device
+        actions = torch.randn(
+            (batch_size, self.action_horizon, self.joint_variable_num_variables),
+            dtype=backbone_features.dtype,
+            device=device,
+        )
+        dt = 1.0 / self.num_inference_timesteps
+        vel_strength = torch.ones_like(actions)
+
+        if "action" in action_input:
+            if options is None:
+                raise ValueError("RTC options are required when action is provided to get_action.")
+            action_horizon_before_padding = options["action_horizon"]
+            overlap_steps = options["rtc_overlap_steps"]
+            actions[:, :overlap_steps] = action_input["action"][
+                :,
+                action_horizon_before_padding - overlap_steps : action_horizon_before_padding,
+                : self.joint_variable_num_variables,
+            ]
+            vel_strength[:, : options["rtc_frozen_steps"]] = 0.0
+            intermediate_steps = overlap_steps - options["rtc_frozen_steps"]
+            t = torch.linspace(0.0, 1.0, intermediate_steps + 2, device=device)
+            ramp = 1 - torch.exp(-options["rtc_ramp_rate"] * t)
+            ramp = ramp / ramp[-1].clamp_min(1e-8)
+            vel_strength[:, options["rtc_frozen_steps"] : overlap_steps] = ramp[1:-1][None, :, None]
+
+        for t_step in range(self.num_inference_timesteps):
+            t_cont = t_step / float(self.num_inference_timesteps)
+            t_discretized = int(t_cont * self.num_timestep_buckets)
+            timesteps_tensor = torch.full((batch_size,), t_discretized, device=device)
+            joint_tokens = self.joint_variable_encoder(
+                actions,
+                timesteps_tensor,
+                embodiment_id,
+                state_features,
+            )
+            if self.config.use_alternate_vl_dit:
+                model_output = self.model(
+                    hidden_states=joint_tokens,
+                    encoder_hidden_states=backbone_features,
+                    timestep=timesteps_tensor,
+                    image_mask=backbone_output.image_mask,
+                    backbone_attention_mask=backbone_output.backbone_attention_mask,
+                )
+            else:
+                model_output = self.model(
+                    hidden_states=joint_tokens,
+                    encoder_hidden_states=backbone_features,
+                    timestep=timesteps_tensor,
+                )
+            actions = actions + dt * self.joint_variable_decoder(model_output) * vel_strength
+
+        padded_actions = torch.zeros(
+            batch_size,
+            self.action_horizon,
+            self.action_dim,
+            dtype=actions.dtype,
+            device=actions.device,
+        )
+        padded_actions[:, :, : self.joint_variable_num_variables] = actions
+        return BatchFeature(
+            data={
+                "action_pred": padded_actions,
+                "backbone_features": backbone_features,
                 "state_features": state_features,
             }
         )
@@ -917,6 +1303,11 @@ class GR00TN17(PreTrainedModel):
             load_backbone_weights=load_backbone_weights,
             **kwargs,
         )
+        reset_joint_variable_metadata = getattr(
+            pretrained_model.action_head, "reset_joint_variable_metadata_buffers", None
+        )
+        if callable(reset_joint_variable_metadata):
+            reset_joint_variable_metadata()
         pretrained_model.backbone.set_trainable_parameters(
             tune_visual=tune_visual,
             tune_llm=tune_llm,

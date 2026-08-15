@@ -96,6 +96,10 @@ class GrootPolicy(PreTrainedPolicy):
             # Forwarded as a GR00TN17Config override; read back by set_trainable_parameters.
             "tune_top_llm_layers": self.config.tune_top_llm_layers,
             "use_flash_attention": self.config.use_flash_attention,
+            "use_joint_variable_tokens": self.config.use_joint_variable_tokens,
+            "joint_variable_num_variables": len(self.config.joint_variable_types),
+            "joint_variable_types": self.config.joint_variable_types,
+            "joint_variable_state_indices": self.config.joint_variable_state_indices,
         }
         # Surface the inference-time knobs onto the model config only when the user set them; None
         # leaves the value baked into the checkpoint untouched.

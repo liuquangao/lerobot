@@ -24,6 +24,7 @@ from lerobot.common.train_utils import (
     get_step_identifier,
     load_training_metadata,
     push_checkpoint_to_hub,
+    save_checkpoint,
     save_training_metadata,
     save_training_state,
     should_save_checkpoint,
@@ -107,6 +108,20 @@ def test_save_training_state_layout(tmp_path, optimizer, scheduler):
     assert (tmp_path / TRAINING_STATE_DIR / OPTIMIZER_STATE).is_file()
     assert (tmp_path / TRAINING_STATE_DIR / OPTIMIZER_PARAM_GROUPS).is_file()
     assert (tmp_path / TRAINING_STATE_DIR / SCHEDULER_STATE).is_file()
+
+
+def test_save_checkpoint_without_training_state(tmp_path, optimizer, monkeypatch):
+    cfg = make_cfg()
+    cfg.save_pretrained = MagicMock()
+    policy = MagicMock()
+    save_training_state_mock = MagicMock()
+    monkeypatch.setattr("lerobot.common.train_utils.save_training_state", save_training_state_mock)
+
+    save_checkpoint(tmp_path, 10, cfg, policy, optimizer, include_training_state=False)
+
+    policy.save_pretrained.assert_called_once()
+    cfg.save_pretrained.assert_called_once()
+    save_training_state_mock.assert_not_called()
 
 
 # The two-phase resume (resume_before_prepare / resume_after_prepare) is covered in

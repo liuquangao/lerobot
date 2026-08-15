@@ -820,12 +820,14 @@ def train(cfg: TrainPipelineConfig):
                 preprocessor=preprocessor,
                 postprocessor=postprocessor,
                 accelerator=accelerator,
+                include_training_state=cfg.save_training_state,
             )
             if is_main_process():
                 if ema is not None:
                     # Save the shadow for exact resume, plus a directly loadable copy of the EMA
                     # weights (lerobot-eval --policy.path=<checkpoint>/pretrained_model_ema).
-                    torch.save(ema.state_dict(), checkpoint_dir / TRAINING_STATE_DIR / EMA_STATE_FILENAME)
+                    if cfg.save_training_state:
+                        torch.save(ema.state_dict(), checkpoint_dir / TRAINING_STATE_DIR / EMA_STATE_FILENAME)
                     unwrapped_policy = accelerator.unwrap_model(policy)
                     ema_dir = checkpoint_dir / f"{PRETRAINED_MODEL_DIR}_ema"
                     with _ema_weights(ema, unwrapped_policy):
