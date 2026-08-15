@@ -201,6 +201,7 @@ def save_checkpoint(
     preprocessor: PolicyProcessorPipeline | None = None,
     postprocessor: PolicyProcessorPipeline | None = None,
     accelerator: "Accelerator | None" = None,
+    include_training_state: bool = True,
 ) -> None:
     """This function creates the following directory structure:
 
@@ -239,6 +240,8 @@ def save_checkpoint(
         accelerator (Accelerator | None, optional): The accelerator the policy was prepared with;
             used to unwrap the model and required on sharded runs, where it owns the DCP save
             channels. Defaults to None (plain single-process saves).
+        include_training_state: Whether to save optimizer, scheduler, RNG, and step state.
+            Disable this for inference-only checkpoints. Defaults to True.
     """
     pretrained_dir = checkpoint_dir / PRETRAINED_MODEL_DIR
     fmt = cfg.checkpoint_format
@@ -273,9 +276,17 @@ def save_checkpoint(
         if postprocessor is not None:
             postprocessor.save_pretrained(pretrained_dir)
 
-    save_training_state(
-        checkpoint_dir, step, cfg, optimizer, scheduler, accelerator, sharded=sharded, model=policy_to_save
-    )
+    if include_training_state:
+        save_training_state(
+            checkpoint_dir,
+            step,
+            cfg,
+            optimizer,
+            scheduler,
+            accelerator,
+            sharded=sharded,
+            model=policy_to_save,
+        )
     if accelerator is not None:
         accelerator.wait_for_everyone()
 

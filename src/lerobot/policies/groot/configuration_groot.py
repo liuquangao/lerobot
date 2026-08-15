@@ -335,6 +335,20 @@ class GrootConfig(PreTrainedConfig):
     # keep the gripper absolute, matching the Isaac-GR00T single-arm + absolute-gripper convention.
     relative_exclude_joints: list[str] = field(default_factory=list)
 
+    # Experimental iTransformer-style action layout. Instead of treating action
+    # timesteps as DiT tokens and joints as channels, transpose the trajectory so
+    # each controlled variable is one token whose features contain the complete
+    # action horizon. Arm joints and grippers use separate input/output modules,
+    # while sharing the pretrained DiT blocks and their VLM cross-attention.
+    use_joint_variable_tokens: bool = False
+
+    # Dataset-derived metadata for the joint-variable head. These fields are
+    # serialized in checkpoints so inference does not require dataset metadata.
+    joint_variable_action_names: list[str] = field(default_factory=list)
+    joint_variable_types: list[str] = field(default_factory=list)
+    joint_variable_state_indices: list[int] = field(default_factory=list)
+    joint_variable_gripper_patterns: list[str] = field(default_factory=lambda: ["gripper", "finger", "jaw"])
+
     # Training parameters
     optimizer_lr: float = 1e-4
     # Isaac-GR00T N1.7 fine-tunes with AdamW betas (0.9, 0.999).
@@ -476,6 +490,70 @@ class GrootConfig(PreTrainedConfig):
                     f"Action dimension {action_dim} exceeds max_action_dim {self.max_action_dim}. "
                     f"Either reduce action dimension or increase max_action_dim in config."
                 )
+
+        if self.use_joint_variable_tokens:
+            action_dim = self.output_features[ACTION].shape[0]
+            if len(self.joint_variable_types) != action_dim:
+                raise ValueError(
+                    "Joint-variable GR00T requires one joint_variable_types entry per action dimension; "
+                    f"got {len(self.joint_variable_types)} entries for {action_dim} actions. "
+                    "Construct the policy with LeRobot dataset metadata, or provide the metadata fields "
+                    "explicitly when loading a standalone checkpoint."
+                )
+            unsupported_types = set(self.joint_variable_types) - {"arm", "gripper"}
+            if unsupported_types:
+                raise ValueError(
+                    "Joint-variable GR00T supports variable types 'arm' and 'gripper'; "
+                    f"got {sorted(unsupported_types)}."
+                )
+            if len(self.joint_variable_state_indices) != action_dim:
+                raise ValueError(
+                    "Joint-variable GR00T requires one state index per action dimension; "
+                    f"got {len(self.joint_variable_state_indices)} entries for {action_dim} actions."
+                )
+            state_dim = self.input_features[OBS_STATE].shape[0]
+            invalid_state_indices = [
+                index for index in self.joint_variable_state_indices if index < 0 or index >= state_dim
+            ]
+            if invalid_state_indices:
+                raise ValueError(
+                    "Joint-variable GR00T state indices must refer to valid observation.state dimensions; "
+                    f"got invalid indices {invalid_state_indices} for state dimension {state_dim}."
+                )
+
+    def set_dataset_feature_metadata(self, features: dict) -> None:
+        """Derive joint-variable types and state alignment from LeRobot feature names."""
+
+        if not self.use_joint_variable_tokens:
+            return
+
+        def _feature_names(feature_key: str) -> list[str]:
+            feature = features.get(feature_key, {})
+            names = feature.get("names") if isinstance(feature, dict) else getattr(feature, "names", None)
+            return list(names) if names is not None else []
+
+        action_names = _feature_names(ACTION)
+        state_names = _feature_names(OBS_STATE)
+        if not action_names or not state_names:
+            raise ValueError(
+                "Joint-variable GR00T needs named action and observation.state dimensions in dataset metadata."
+            )
+
+        state_name_to_index = {name.casefold(): index for index, name in enumerate(state_names)}
+        missing_state_names = [name for name in action_names if name.casefold() not in state_name_to_index]
+        if missing_state_names:
+            raise ValueError(
+                "Joint-variable GR00T requires each action variable to have a matching observation.state "
+                f"variable; missing matches for {missing_state_names}."
+            )
+
+        patterns = [pattern.casefold() for pattern in self.joint_variable_gripper_patterns]
+        self.joint_variable_action_names = action_names
+        self.joint_variable_types = [
+            "gripper" if any(pattern in name.casefold() for pattern in patterns) else "arm"
+            for name in action_names
+        ]
+        self.joint_variable_state_indices = [state_name_to_index[name.casefold()] for name in action_names]
 
     def get_optimizer_preset(self) -> AdamWConfig:
         """Return optimizer configuration."""

@@ -154,6 +154,8 @@ class TrainPipelineConfig(HubMixin):
     save_freq: int = 20_000
     # Model-artifact format inside checkpoints; non-default values require a sharded run.
     checkpoint_format: CheckpointFormat = CheckpointFormat.SAFETENSORS
+    # When False, checkpoints contain only inference artifacts under pretrained_model/.
+    save_training_state: bool = True
     use_policy_training_preset: bool = True
     optimizer: OptimizerConfig | None = None
     scheduler: LRSchedulerConfig | None = None
